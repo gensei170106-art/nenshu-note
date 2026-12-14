@@ -229,6 +229,10 @@
   details.more summary { cursor: pointer; color: var(--text-2); font-size: 13px; }
   .footer-note { color: var(--muted); font-size: 12px; text-align: center; margin-top: 18px; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  /* スマホ: 16px 未満の入力欄をタップすると iPhone が画面を拡大するので、16px にそろえる */
+  @media (pointer: coarse) {
+    input.inp, select.inp, .it .inp { font-size: 16px; }
+  }
 </style>
 </head>
 <body>
@@ -1198,7 +1202,19 @@ $('#manual').onclick = () => {
   openReview({ year: state.year, month: state.year === today.getFullYear() ? today.getMonth() + 1 : 1, type: 'salary', fileName: '', items: [], warnings: [], detectNote: '' })
     .then(r => r && render());
 };
+// iPhone・iPad では、ホーム画面から開いたときにダウンロードがうまく動かないことがあるので、
+// 共有シート（「"ファイル"に保存」が選べる）で渡す。パソコンは今までどおりダウンロードする。
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const download = (name, text, type) => {
+  if (IS_IOS && navigator.canShare) {
+    const file = new File([text], name, { type });
+    if (navigator.canShare({ files: [file] })) {
+      navigator.share({ files: [file] }).catch(err => {
+        if (err && err.name !== 'AbortError') alert('保存できませんでした：' + (err.message || err));
+      });
+      return;
+    }
+  }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type }));
   a.download = name; document.body.appendChild(a); a.click();
