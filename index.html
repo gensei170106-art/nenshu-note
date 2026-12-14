@@ -207,7 +207,7 @@
   .pv-toggle { display: none; }
   @media (max-width: 899px) { .pv-toggle { display: inline-flex; } }
   .meta { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; }
-  @media (min-width: 520px) { .meta { grid-template-columns: 1fr 1fr 1.2fr; } }
+  @media (min-width: 700px) { .meta { grid-template-columns: 1fr 1fr 1.2fr 1.2fr; } }
   .warn { background: var(--warn-bg); color: var(--warn-ink); border-radius: 9px; padding: 8px 10px; font-size: 12.5px; }
   .warn + .warn { margin-top: 6px; }
   .grp-h { font-size: 12.5px; font-weight: 700; color: var(--text-2); margin: 14px 0 6px; display: flex; align-items: center; gap: 6px; }
@@ -229,6 +229,9 @@
   details.more summary { cursor: pointer; color: var(--text-2); font-size: 13px; }
   .footer-note { color: var(--muted); font-size: 12px; text-align: center; margin-top: 18px; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .jobnav .seg { width: 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .jobnav .seg button { padding: 9px 0; font-size: 14px; }
+  .slip .tag.side { background: color-mix(in srgb, var(--s1) 16%, var(--surface)); color: var(--s1); }
   /* スマホ: 16px 未満の入力欄をタップすると iPhone が画面を拡大するので、16px にそろえる */
   @media (pointer: coarse) {
     input.inp, select.inp, .it .inp { font-size: 16px; }
@@ -260,6 +263,7 @@
       <input type="file" id="file" accept="application/pdf,.pdf" multiple class="sr">
     </label>
 
+    <div class="jobnav" id="jobnav" hidden></div>
     <div class="grid kpis" id="kpis"></div>
 
     <div class="grid two">
@@ -284,7 +288,7 @@
         <button class="btn small" id="manual">＋ 手入力で明細を追加</button>
         <button class="btn small" id="exportJson">バックアップを保存</button>
         <button class="btn small" id="importJson">バックアップから復元</button>
-        <button class="btn small" id="exportCsv">この年をCSVで出力</button>
+        <button class="btn small" id="exportCsv">表示中の年をCSVで出力</button>
         <button class="btn small ghost danger" id="wipe">すべて削除</button>
         <input type="file" id="importFile" accept="application/json,.json" class="sr">
       </div>
@@ -361,6 +365,7 @@ let state = {
   })(),
   tab: 'pay',
   matrix: false,
+  job: 'all',   // 表示する区分: all（全体）/ main（本業）/ side（副業）
 };
 
 // ==PARSER START==
@@ -709,16 +714,55 @@ function slipTotals(s) {
 const zero = () => ({ gross: 0, deduct: 0, net: 0 });
 const addT = (a, t) => { a.gross += t.gross; a.deduct += t.deduct; a.net += t.net; return a; };
 
-function getRange(year) { return data.settings.range[year] || [1, 12]; }
+// 本業・副業（job が無い古い明細は本業として扱う）
+const JOBS = { main: '本業', side: '副業' };
+const jobOf = s => (s.job === 'side' ? 'side' : 'main');
+const hasSide = () => data.slips.some(s => jobOf(s) === 'side');
+// 「給与が出る期間」と「賞与の見込み」は本業・副業で別々に持つ（本業は今までどおり年だけのキー）
+const setKey = (year, job) => (job === 'side' ? `${year}-side` : String(year));
+function getRange(year, job = 'main') { return data.settings.range[setKey(year, job)] || [1, 12]; }
 
+// 画面で選んでいる区分（全体・本業・副業）の集計。全体は本業と副業を別々に見込んでから足す
 function summarize(year) {
-  const slips = data.slips.filter(s => s.year === year);
+  if (state.job !== 'all') return summarizeJob(year, state.job);
+  const a = summarizeJob(year, 'main');
+  if (!data.slips.some(s => s.year === year && jobOf(s) === 'side') && !(+data.settings.bonus[setKey(year, 'side')] > 0)) return a;
+  const b = summarizeJob(year, 'side');
+  const add2 = (x, y) => addT(addT(zero(), x), y);
+  const months = a.months.map((m, i) => {
+    const n = b.months[i];
+    const comb = k => (m[k] || n[k]) ? add2(m[k] || zero(), n[k] || zero()) : null;
+    return { m: m.m, salary: comb('salary'), bonus: comb('bonus') };
+  });
+  const map = new Map();
+  for (const it of [...a.items, ...b.items]) {
+    const k = it.cat + '|' + it.name;
+    if (!map.has(k)) { map.set(k, { ...it, byMonth: [...it.byMonth], salaryByMonth: [...it.salaryByMonth] }); continue; }
+    const e = map.get(k);
+    e.total += it.total; e.avg += it.avg; e.projected += it.projected;
+    it.byMonth.forEach((v, i) => { e.byMonth[i] += v; e.salaryByMonth[i] += it.salaryByMonth[i]; });
+  }
+  const proj = { gross: a.proj.gross + b.proj.gross, net: a.proj.net + b.proj.net };
+  proj.deduct = proj.gross - proj.net;
+  return {
+    year, job: 'all', parts: { main: a, side: b },
+    slips: [...a.slips, ...b.slips], months, salaryMonths: months.filter(m => m.salary),
+    avg: add2(a.avg, b.avg), projMonths: [...new Set([...a.projMonths, ...b.projMonths])].sort((x, y) => x - y),
+    projByMonth: a.projByMonth.map((v, i) => v + b.projByMonth[i]),
+    actual: add2(a.actual, b.actual), actualSalary: add2(a.actualSalary, b.actualSalary), actualBonus: add2(a.actualBonus, b.actualBonus),
+    bonusF: a.bonusF + b.bonusF, proj, items: [...map.values()],
+    commute: a.commute + b.commute, reimburse: a.reimburse + b.reimburse,
+  };
+}
+
+function summarizeJob(year, job) {
+  const slips = data.slips.filter(s => s.year === year && jobOf(s) === job);
   const months = Array.from({ length: 12 }, (_, i) => ({ m: i + 1, salary: null, bonus: null }));
   for (const s of slips) {
     const mo = months[s.month - 1];
     mo[s.type] = addT(mo[s.type] || zero(), slipTotals(s));
   }
-  const [r0, r1] = getRange(year);
+  const [r0, r1] = getRange(year, job);
   const salaryMonths = months.filter(m => m.salary);
   const basis = data.settings.method === 'recent3' ? salaryMonths.slice(-3) : salaryMonths;
   const avg = zero();
@@ -727,7 +771,7 @@ function summarize(year) {
   const projMonths = salaryMonths.length ? months.filter(m => !m.salary && m.m >= r0 && m.m <= r1).map(m => m.m) : [];
   const actual = zero(), actualSalary = zero(), actualBonus = zero();
   months.forEach(m => { if (m.salary) { addT(actual, m.salary); addT(actualSalary, m.salary); } if (m.bonus) { addT(actual, m.bonus); addT(actualBonus, m.bonus); } });
-  const bonusF = Math.max(0, +data.settings.bonus[year] || 0);
+  const bonusF = Math.max(0, +data.settings.bonus[setKey(year, job)] || 0);
   const bonusNetRatio = actualBonus.gross > 0 ? actualBonus.net / actualBonus.gross : 0.8;
   const r = projMonths.length;
   const proj = {
@@ -755,7 +799,8 @@ function summarize(year) {
   });
   const commute = items.filter(i => i.cat === 'pay' && /通勤|交通費/.test(i.name) && !/(^|[^非])課税/.test(i.name)).reduce((a, i) => a + i.total, 0);
   const reimburse = items.filter(i => i.cat === 'pay' && /立替|経費|精算/.test(i.name)).reduce((a, i) => a + i.total, 0);
-  return { year, slips, months, salaryMonths, basis, avg, projMonths, actual, actualSalary, actualBonus, bonusF, bonusNetRatio, proj, items, commute, reimburse };
+  const projByMonth = months.map(m => (projMonths.includes(m.m) ? avg.gross : 0));
+  return { year, job, slips, months, salaryMonths, basis, avg, projMonths, projByMonth, actual, actualSalary, actualBonus, bonusF, bonusNetRatio, proj, items, commute, reimburse };
 }
 
 // =====================================================================
@@ -763,6 +808,13 @@ function summarize(year) {
 // =====================================================================
 function render() {
   $('#yLabel').textContent = state.year + '年';
+  // 副業の明細が1件でもあれば「全体・本業・副業」の切り替えを出す
+  const side = hasSide();
+  if (!side) state.job = 'all';
+  const nav = $('#jobnav');
+  nav.hidden = !side;
+  nav.innerHTML = `<div class="seg">${[['all', '全体'], ['main', '本業'], ['side', '副業']].map(([v, l]) =>
+    `<button data-v="${v}" class="${state.job === v ? 'on' : ''}">${l}</button>`).join('')}</div>`;
   const S = summarize(state.year);
   renderKpis(S);
   renderChart(S);
@@ -775,16 +827,20 @@ function renderKpis(S) {
   const nSal = S.salaryMonths.length, nBon = S.months.filter(m => m.bonus).length;
   const has = S.slips.length > 0;
   const r = S.projMonths.length;
+  const jl = state.job === 'main' ? '本業の' : state.job === 'side' ? '副業の' : '';
+  const projNote = S.parts
+    ? `本業 ${man(S.parts.main.proj.gross)}＋副業 ${man(S.parts.side.proj.gross)}（それぞれの月平均で計算）`
+    : (r ? `残り${r}ヶ月を月平均 ${man(S.avg.gross)} で計算` : '対象期間の給与はすべて登録済み') + (S.bonusF ? `・賞与見込み ${man(S.bonusF)} 含む` : '');
   $('#kpis').innerHTML = `
     <div class="card kpi">
-      <div class="label">額面年収（ここまでの実績）</div>
+      <div class="label">${jl}額面年収（ここまでの実績）</div>
       <div class="value num">${has ? yen(S.actual.gross) : '—'}</div>
-      <div class="note">${has ? `給与 ${nSal}ヶ月${nBon ? `・賞与 ${nBon}回` : ''}の合計` : '明細を追加すると計算されます'}</div>
+      <div class="note">${has ? (S.parts ? `本業 ${man(S.parts.main.actual.gross)}・副業 ${man(S.parts.side.actual.gross)}` : `給与 ${nSal}ヶ月${nBon ? `・賞与 ${nBon}回` : ''}の合計`) : '明細を追加すると計算されます'}</div>
     </div>
     <div class="card kpi hero">
-      <div class="label">${state.year}年の見込み年収（額面）</div>
+      <div class="label">${state.year}年の${jl}見込み年収（額面）</div>
       <div class="value num">${has ? yen(S.proj.gross) : '—'}</div>
-      <div class="note">${has ? (r ? `残り${r}ヶ月を月平均 ${man(S.avg.gross)} で計算` : '対象期間の給与はすべて登録済み') + (S.bonusF ? `・賞与見込み ${man(S.bonusF)} 含む` : '') : '—'}</div>
+      <div class="note">${has ? projNote : '—'}</div>
     </div>
     <div class="card kpi">
       <div class="label">手取り（実績）</div>
@@ -820,7 +876,7 @@ function renderChart(S) {
   const cols = S.months.map(m => {
     const a = addT(addT(zero(), m.salary || zero()), m.bonus || zero());
     const has = !!(m.salary || m.bonus);
-    const proj = S.projMonths.includes(m.m) ? S.avg.gross : 0;
+    const proj = S.projByMonth[m.m - 1];
     return { m: m.m, has, a, proj, bonus: !!m.bonus };
   });
   const maxV = Math.max(10000, ...cols.map(c => Math.max(c.has ? Math.max(c.a.gross, c.a.net + c.a.deduct) : 0, c.proj)));
@@ -891,16 +947,42 @@ document.addEventListener('pointerdown', e => {
 
 function renderProj(S) {
   const y = S.year;
-  const [r0, r1] = getRange(y);
+  if (S.parts) {
+    // 全体の表示: 本業・副業の見込みの内訳だけを出す（設定はそれぞれの表示で変える）
+    const { main: a, side: b } = S.parts;
+    const line = (label, P) => `<div class="r"><span>${label}（実績 ${man(P.actual.gross)}＋見込み ${man(P.proj.gross - P.actual.gross)}）</span><b class="num">${yen(P.proj.gross)}</b></div>`;
+    $('#proj').innerHTML = `
+      <h2>見込み年収の計算</h2>
+      <div class="stack">
+        <div class="field"><label>月給の見込み方</label>
+          <div class="seg" id="method">
+            <button data-v="all" class="${data.settings.method === 'all' ? 'on' : ''}">登録済み全月の平均</button>
+            <button data-v="recent3" class="${data.settings.method === 'recent3' ? 'on' : ''}">直近3ヶ月の平均</button>
+          </div>
+        </div>
+        <div class="breakdown">
+          ${line('本業', a)}
+          ${line('副業', b)}
+          <div class="r total"><span>見込み年収（合計）</span><span class="num">${yen(S.proj.gross)}</span></div>
+          ${S.commute + S.reimburse > 0 ? `<p class="hint" style="margin:8px 0 0">${[S.commute > 0 ? `通勤手当 ${yen(S.commute)}` : '', S.reimburse > 0 ? `立替経費など ${yen(S.reimburse)}` : ''].filter(Boolean).join('・')}は、非課税分なら源泉徴収票の「支払金額」には含まれません（目安：${yen(S.actual.gross - S.commute - S.reimburse)}）。</p>` : ''}
+        </div>
+        <p class="hint" style="margin:0">本業と副業は、それぞれの月平均で別々に見込んでから足しています。「給与が出る期間」と「今後の賞与」は、上の「本業」「副業」に切り替えると、それぞれ設定できます。</p>
+      </div>`;
+    $('#method').onclick = e => { const v = e.target.dataset.v; if (!v) return; data.settings.method = v; save(); render(); };
+    return;
+  }
+  const job = S.job || 'main';
+  const key = setKey(y, job);
+  const [r0, r1] = getRange(y, job);
   const opts = (sel) => Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${sel === i + 1 ? 'selected' : ''}>${i + 1}月</option>`).join('');
   // 前年の賞与（今年まだ来ていない月のもの）を参考表示
   const lastMonth = S.slips.length ? Math.max(...S.slips.map(s => s.month)) : 0;
-  const prevBon = data.slips.filter(s => s.year === y - 1 && s.type === 'bonus' && s.month > lastMonth &&
-    !data.slips.some(t => t.year === y && t.type === 'bonus' && t.month === s.month));
+  const prevBon = data.slips.filter(s => s.year === y - 1 && jobOf(s) === job && s.type === 'bonus' && s.month > lastMonth &&
+    !data.slips.some(t => t.year === y && jobOf(t) === job && t.type === 'bonus' && t.month === s.month));
   const prevSum = prevBon.reduce((a, s) => a + slipTotals(s).gross, 0);
   const r = S.projMonths.length;
   $('#proj').innerHTML = `
-    <h2>見込み年収の計算</h2>
+    <h2>見込み年収の計算${state.job === 'all' ? '' : ` <span class="sub">${JOBS[job]}</span>`}</h2>
     <div class="stack">
       <div class="field"><label>月給の見込み方</label>
         <div class="seg" id="method">
@@ -908,7 +990,7 @@ function renderProj(S) {
           <button data-v="recent3" class="${data.settings.method === 'recent3' ? 'on' : ''}">直近3ヶ月の平均</button>
         </div>
       </div>
-      <div class="field"><label>給与が出る期間（途中入社・退職の場合に変更）</label>
+      <div class="field"><label>${job === 'side' ? '副業の給与が出る期間（途中で始めた・やめた場合に変更）' : '給与が出る期間（途中入社・退職の場合に変更）'}</label>
         <div class="row"><select class="inp" id="r0">${opts(r0)}</select>〜<select class="inp" id="r1">${opts(r1)}</select></div>
       </div>
       <div class="field"><label for="bonusF">今後もらう予定の賞与（額面・合計）</label>
@@ -928,14 +1010,14 @@ function renderProj(S) {
   const setRange = () => {
     let a = +$('#r0').value, b = +$('#r1').value;
     if (a > b) [a, b] = [b, a];
-    if (a === 1 && b === 12) delete data.settings.range[y]; else data.settings.range[y] = [a, b];
+    if (a === 1 && b === 12) delete data.settings.range[key]; else data.settings.range[key] = [a, b];
     save(); render();
   };
   $('#r0').onchange = setRange; $('#r1').onchange = setRange;
   const bi = $('#bonusF');
-  bi.onchange = () => { const v = parseInput(bi.value); data.settings.bonus[y] = Number.isFinite(v) ? Math.max(0, v) : 0; save(); render(); };
+  bi.onchange = () => { const v = parseInput(bi.value); data.settings.bonus[key] = Number.isFinite(v) ? Math.max(0, v) : 0; save(); render(); };
   const up = $('#usePrev');
-  if (up) up.onclick = () => { data.settings.bonus[y] = +up.dataset.v; save(); render(); };
+  if (up) up.onclick = () => { data.settings.bonus[key] = +up.dataset.v; save(); render(); };
 }
 
 function renderItems(S) {
@@ -961,15 +1043,15 @@ function renderItems(S) {
       }).join('')}</tbody>
       ${isMoney ? `<tfoot><tr><td>合計</td><td class="num">${yen(tot)}</td><td class="num">${yen(totP)}</td><td></td></tr></tfoot>` : ''}
     </table></div>
-    ${isMoney && r ? `<p class="hint" style="margin:8px 0 0">年間見込み ＝ 実績 ＋ 各項目の月平均（給与のみ）× 残り${r}ヶ月。賞与の見込みは項目別には含みません。</p>` : ''}`;
+    ${isMoney && r ? `<p class="hint" style="margin:8px 0 0">年間見込み ＝ 実績 ＋ 各項目の月平均（給与のみ）× ${S.parts ? '残りの月数（本業・副業それぞれ）' : `残り${r}ヶ月`}。賞与の見込みは項目別には含みません。</p>` : ''}`;
   } else {
     body = `<div class="scroll-x"><table class="matrix"><thead><tr><th>項目</th>${S.months.map(m => `<th>${m.m}月</th>`).join('')}<th>合計</th></tr></thead>
-      <tbody>${list.map(i => `<tr><td>${esc(i.name)}</td>${i.byMonth.map((v, k) => `<td class="num">${v ? (isMoney ? v.toLocaleString('ja-JP') : fmtQty(v)) : (S.projMonths.includes(k + 1) ? '<span class="hint">–</span>' : '')}</td>`).join('')}<td class="num"><b>${isMoney ? i.total.toLocaleString('ja-JP') : fmtQty(i.total, i.unit)}</b></td></tr>`).join('')}</tbody>
+      <tbody>${list.map(i => `<tr><td>${esc(i.name)}</td>${i.byMonth.map((v, k) => `<td class="num">${v ? (isMoney ? v.toLocaleString('ja-JP') : fmtQty(v)) : (S.projByMonth[k] > 0 ? '<span class="hint">–</span>' : '')}</td>`).join('')}<td class="num"><b>${isMoney ? i.total.toLocaleString('ja-JP') : fmtQty(i.total, i.unit)}</b></td></tr>`).join('')}</tbody>
       ${isMoney ? `<tfoot><tr><td>合計</td>${S.months.map((m, k) => { const v = list.reduce((a, i) => a + i.byMonth[k], 0); return `<td class="num">${v ? v.toLocaleString('ja-JP') : ''}</td>`; }).join('')}<td class="num">${list.reduce((a, i) => a + i.total, 0).toLocaleString('ja-JP')}</td></tr></tfoot>` : ''}
     </table></div><p class="hint" style="margin:8px 0 0">金額の単位は円。横にスクロールできます。</p>`;
   }
   $('#items').innerHTML = `
-    <h2>項目ごとの合計 <span class="sub">${S.year}年</span></h2>
+    <h2>項目ごとの合計 <span class="sub">${S.year}年${state.job === 'all' ? '' : '・' + JOBS[state.job]}</span></h2>
     <div class="tabs">
       <div class="seg" id="tabs">
         <button data-t="pay" class="${tab === 'pay' ? 'on' : ''}">支給</button>
@@ -984,13 +1066,14 @@ function renderItems(S) {
 }
 
 function renderSlips(S) {
-  const list = [...S.slips].sort((a, b) => a.month - b.month || (a.type === 'bonus') - (b.type === 'bonus'));
-  $('#slips').innerHTML = `<h2>登録した明細 <span class="sub">${list.length}件</span></h2>
+  const list = [...S.slips].sort((a, b) => a.month - b.month || (jobOf(a) === 'side') - (jobOf(b) === 'side') || (a.type === 'bonus') - (b.type === 'bonus'));
+  const side = hasSide();
+  $('#slips').innerHTML = `<h2>登録した明細 <span class="sub">${list.length}件${state.job === 'all' ? '' : '・' + JOBS[state.job]}</span></h2>
     ${list.length ? list.map(s => {
       const t = slipTotals(s);
       return `<div class="slip">
         <div class="m num">${s.month}月</div>
-        <div class="info"><span class="tag ${s.type === 'bonus' ? 'bonus' : ''}">${s.type === 'bonus' ? '賞与' : '給与'}</span>
+        <div class="info">${side ? `<span class="tag ${jobOf(s)}">${JOBS[jobOf(s)]}</span> ` : ''}<span class="tag ${s.type === 'bonus' ? 'bonus' : ''}">${s.type === 'bonus' ? '賞与' : '給与'}</span>
           <div class="f">${esc(s.memo || s.fileName || '手入力')}</div></div>
         <div class="amt num">総支給 <b>${yen(t.gross)}</b><br>手取り ${yen(t.net)}</div>
         <button class="btn small ghost" data-edit="${s.id}" aria-label="編集">編集</button>
@@ -1007,7 +1090,10 @@ function renderSlips(S) {
 // =====================================================================
 // 読み取り結果の確認・編集画面
 // =====================================================================
+// 続けて取り込むときは、直前に選んだ本業・副業を引き継ぐ
+let lastJob = null;
 function openReview(draft, opts = {}) {
+  if (draft.job !== 'main' && draft.job !== 'side') draft.job = 'main';
   return new Promise(resolve => {
     const ov = document.createElement('div');
     ov.className = 'overlay full';
@@ -1035,7 +1121,7 @@ function openReview(draft, opts = {}) {
     if (!years.includes(draft.year)) years.push(draft.year);
 
     const renderForm = () => {
-      const dup = data.slips.filter(s => s.id !== draft.editingId && s.year === draft.year && s.month === draft.month && s.type === draft.type);
+      const dup = data.slips.filter(s => s.id !== draft.editingId && s.year === draft.year && s.month === draft.month && s.type === draft.type && jobOf(s) === draft.job);
       const groups = CAT_ORDER.map(c => ({ c, rows: draft.items.map((it, i) => ({ it, i })).filter(x => x.it.cat === c) })).filter(g => g.rows.length);
       $('#form', ov).innerHTML = `
         ${(draft.warnings || []).map(w => `<div class="warn">${esc(w)}</div>`).join('')}
@@ -1044,10 +1130,12 @@ function openReview(draft, opts = {}) {
           <div class="field"><label>支給月</label><select class="inp" data-f="month">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${draft.month === i + 1 ? 'selected' : ''}>${i + 1}月</option>`).join('')}</select></div>
           <div class="field" style="grid-column: 1 / -1; grid-column: auto"><label>種類</label>
             <div class="seg" data-f="type"><button data-v="salary" class="${draft.type === 'salary' ? 'on' : ''}">給与</button><button data-v="bonus" class="${draft.type === 'bonus' ? 'on' : ''}">賞与</button></div></div>
+          <div class="field"><label>本業・副業</label>
+            <div class="seg" data-f="job"><button data-v="main" class="${draft.job === 'main' ? 'on' : ''}">本業</button><button data-v="side" class="${draft.job === 'side' ? 'on' : ''}">副業</button></div></div>
         </div>
         ${draft.detectNote ? `<p class="hint" style="margin:6px 0 0">${esc(draft.detectNote)}</p>` : ''}
-        ${dup.length ? `<label class="chk" style="margin-top:8px"><input type="checkbox" id="replace" ${draft.replace !== false ? 'checked' : ''}> ${draft.year}年${draft.month}月の${draft.type === 'bonus' ? '賞与' : '給与'}は登録済みです。置き換える（外すと追加で登録）</label>` : ''}
-        <div class="field" style="margin-top:10px"><label>メモ（任意）</label><input class="inp" data-f="memo" value="${esc(draft.memo || '')}" placeholder="例：本業 / 副業 / 再発行分"></div>
+        ${dup.length ? `<label class="chk" style="margin-top:8px"><input type="checkbox" id="replace" ${draft.replace !== false ? 'checked' : ''}> ${draft.year}年${draft.month}月の${JOBS[draft.job]}の${draft.type === 'bonus' ? '賞与' : '給与'}は登録済みです。置き換える（外すと追加で登録）</label>` : ''}
+        <div class="field" style="margin-top:10px"><label>メモ（任意）</label><input class="inp" data-f="memo" value="${esc(draft.memo || '')}" placeholder="例：会社名 / 再発行分"></div>
         ${groups.map(g => `<div class="grp-h"><span class="dot" style="background:${g.c === 'pay' ? 'var(--s1)' : g.c === 'deduct' ? 'var(--s2)' : 'var(--muted)'}"></span>${CAT_LABEL[g.c]}</div>
           ${g.rows.map(({ it, i }) => `<div class="it" data-i="${i}">
             <input class="inp" data-k="name" value="${esc(it.name)}" aria-label="項目名">
@@ -1099,6 +1187,8 @@ function openReview(draft, opts = {}) {
     ov.addEventListener('click', e => {
       const segBtn = e.target.closest('[data-f="type"] button');
       if (segBtn) { draft.type = segBtn.dataset.v; renderForm(); return; }
+      const jobBtn = e.target.closest('[data-f="job"] button');
+      if (jobBtn) { draft.job = jobBtn.dataset.v; lastJob = draft.job; renderForm(); return; }
       const a = e.target.closest('[data-a]')?.dataset.a;
       if (!a) return;
       if (a === 'pv') { const pv = $('#pv', ov); pv.classList.toggle('collapsed'); e.target.textContent = pv.classList.contains('collapsed') ? 'PDFを表示' : 'PDFを隠す'; }
@@ -1122,9 +1212,9 @@ function openReview(draft, opts = {}) {
       if (a === 'save') {
         const items = draft.items.filter(it => String(it.name).trim()).map(it => ({ name: String(it.name).trim(), cat: it.cat, value: +it.value || 0, unit: it.cat === 'attend' ? (it.unit || '') : '' }));
         if (!items.length && !confirm('項目が空のまま保存しますか？')) return;
-        const slip = { id: draft.editingId || uid(), year: draft.year, month: draft.month, type: draft.type, memo: draft.memo || '', fileName: draft.fileName || '', items, createdAt: draft.createdAt || Date.now() };
+        const slip = { id: draft.editingId || uid(), year: draft.year, month: draft.month, type: draft.type, job: draft.job, memo: draft.memo || '', fileName: draft.fileName || '', items, createdAt: draft.createdAt || Date.now() };
         const dup = $('#replace', ov);
-        if (dup && dup.checked) data.slips = data.slips.filter(s => !(s.id !== slip.id && s.year === slip.year && s.month === slip.month && s.type === slip.type));
+        if (dup && dup.checked) data.slips = data.slips.filter(s => !(s.id !== slip.id && s.year === slip.year && s.month === slip.month && s.type === slip.type && jobOf(s) === slip.job));
         const idx = data.slips.findIndex(s => s.id === slip.id);
         if (idx >= 0) data.slips[idx] = slip; else data.slips.push(slip);
         save();
@@ -1142,6 +1232,7 @@ async function processFiles(files) {
   files = [...files].filter(f => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
   if (!files.length) { toast('PDFファイルを選んでください'); return; }
   let saved = 0;
+  lastJob = null;
   for (let k = 0; k < files.length; k++) {
     const file = files[k];
     busy(files.length > 1 ? `読み取り中…（${k + 1}/${files.length}）` : '読み取り中…');
@@ -1172,6 +1263,8 @@ async function processFiles(files) {
       year: meta.year || today.getFullYear(),
       month: meta.month || today.getMonth() + 1,
       type: meta.bonus ? 'bonus' : 'salary',
+      // 本業・副業: 副業の表示中・ファイル名に「副業」・同じ取り込みで直前に選んだもの、の順に決める
+      job: state.job === 'side' || /副業/.test(file.name) ? 'side' : (lastJob || 'main'),
       fileName: file.name,
       items: parsed ? parsed.items : [],
       warnings, detectNote,
@@ -1198,8 +1291,9 @@ window.addEventListener('drop', e => e.preventDefault());
 
 $('#yPrev').onclick = () => { state.year--; render(); };
 $('#yNext').onclick = () => { state.year++; render(); };
+$('#jobnav').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== state.job) { state.job = v; render(); } };
 $('#manual').onclick = () => {
-  openReview({ year: state.year, month: state.year === today.getFullYear() ? today.getMonth() + 1 : 1, type: 'salary', fileName: '', items: [], warnings: [], detectNote: '' })
+  openReview({ year: state.year, month: state.year === today.getFullYear() ? today.getMonth() + 1 : 1, type: 'salary', job: state.job === 'side' ? 'side' : 'main', fileName: '', items: [], warnings: [], detectNote: '' })
     .then(r => r && render());
 };
 // iPhone・iPad では、ホーム画面から開いたときにダウンロードがうまく動かないことがあるので、
@@ -1250,7 +1344,7 @@ $('#exportCsv').onclick = () => {
   rows.push(['合計', '総支給額', ...tm('gross'), S.actual.gross, Math.round(S.proj.gross)].map(q).join(','));
   rows.push(['合計', '控除合計', ...tm('deduct'), S.actual.deduct, Math.round(S.proj.deduct)].map(q).join(','));
   rows.push(['合計', '差引支給額（手取り）', ...tm('net'), S.actual.net, Math.round(S.proj.net)].map(q).join(','));
-  download(`年収ノート_${state.year}年.csv`, '﻿' + rows.join('\r\n'), 'text/csv');
+  download(`年収ノート_${state.year}年${state.job === 'all' ? '' : '_' + JOBS[state.job]}.csv`, '﻿' + rows.join('\r\n'), 'text/csv');
 };
 $('#wipe').onclick = () => {
   if (!confirm('すべての明細と設定を削除します。元に戻せません。よろしいですか？')) return;
