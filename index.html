@@ -1090,10 +1090,33 @@ function renderSlips(S) {
 // =====================================================================
 // 読み取り結果の確認・編集画面
 // =====================================================================
-// 続けて取り込むときは、直前に選んだ本業・副業を引き継ぐ
-let lastJob = null;
+// 新しい明細の本業・副業を自動で決める（本人の指定 2026-12-14）
+//   - 副業の表示中に追加した・ファイル名に「副業」がある → 副業
+//   - 同じ年月・同じ種類（給与／賞与）の本業がまだ無い → 本業
+//   - 本業がもうある → 副業。ただし同じ明細の入れ直し（ファイル名が同じ、または総支給と手取りが同じ）なら本業のまま置き換え
+// あわせて「置き換える」の初期値も決める（入れ直しのときだけ置き換え、それ以外は追加）
+const sameSlip = (a, b, tb) => {
+  if (a.fileName && b.fileName && a.fileName === b.fileName) return true;
+  const ta = slipTotals(a);
+  return tb.gross > 0 && Math.round(ta.gross) === Math.round(tb.gross) && Math.round(ta.net) === Math.round(tb.net);
+};
+function applyAutoJob(d) {
+  const t = slipTotals(d);
+  const same = data.slips.filter(s => s.id !== d.editingId && s.year === d.year && s.month === d.month && s.type === d.type);
+  const kind = d.type === 'bonus' ? '賞与' : '給与';
+  const mains = same.filter(s => jobOf(s) === 'main');
+  let job, note = '';
+  if (state.job === 'side' || /副業/.test(d.fileName || '')) job = 'side';
+  else if (!mains.length) job = 'main';
+  else if (mains.some(s => sameSlip(s, d, t))) { job = 'main'; note = `${d.year}年${d.month}月の本業の${kind}と同じ明細なので、本業として置き換えます。`; }
+  else { job = 'side'; note = `${d.year}年${d.month}月の本業の${kind}はもう登録されているので、副業にしました。違っていたら「本業」に切り替えてください。`; }
+  d.job = job;
+  d.jobNote = note;
+  d.replace = same.filter(s => jobOf(s) === job).some(s => sameSlip(s, d, t));
+}
 function openReview(draft, opts = {}) {
   if (draft.job !== 'main' && draft.job !== 'side') draft.job = 'main';
+  if (!draft.editingId && !draft.jobManual) applyAutoJob(draft);
   return new Promise(resolve => {
     const ov = document.createElement('div');
     ov.className = 'overlay full';
@@ -1134,6 +1157,7 @@ function openReview(draft, opts = {}) {
             <div class="seg" data-f="job"><button data-v="main" class="${draft.job === 'main' ? 'on' : ''}">本業</button><button data-v="side" class="${draft.job === 'side' ? 'on' : ''}">副業</button></div></div>
         </div>
         ${draft.detectNote ? `<p class="hint" style="margin:6px 0 0">${esc(draft.detectNote)}</p>` : ''}
+        ${draft.jobNote ? `<p class="hint" style="margin:4px 0 0;color:var(--s1)">${esc(draft.jobNote)}</p>` : ''}
         ${dup.length ? `<label class="chk" style="margin-top:8px"><input type="checkbox" id="replace" ${draft.replace !== false ? 'checked' : ''}> ${draft.year}年${draft.month}月の${JOBS[draft.job]}の${draft.type === 'bonus' ? '賞与' : '給与'}は登録済みです。置き換える（外すと追加で登録）</label>` : ''}
         <div class="field" style="margin-top:10px"><label>メモ（任意）</label><input class="inp" data-f="memo" value="${esc(draft.memo || '')}" placeholder="例：会社名 / 再発行分"></div>
         ${groups.map(g => `<div class="grp-h"><span class="dot" style="background:${g.c === 'pay' ? 'var(--s1)' : g.c === 'deduct' ? 'var(--s2)' : 'var(--muted)'}"></span>${CAT_LABEL[g.c]}</div>
@@ -1174,7 +1198,7 @@ function openReview(draft, opts = {}) {
     });
     ov.addEventListener('change', e => {
       const f = e.target.dataset.f;
-      if (f === 'year' || f === 'month') { draft[f] = +e.target.value; renderForm(); return; }
+      if (f === 'year' || f === 'month') { draft[f] = +e.target.value; if (!draft.editingId && !draft.jobManual) applyAutoJob(draft); renderForm(); return; }
       if (e.target.id === 'replace') { draft.replace = e.target.checked; return; }
       const row = e.target.closest('.it');
       if (row && e.target.dataset.k === 'cat') {
@@ -1186,9 +1210,15 @@ function openReview(draft, opts = {}) {
     });
     ov.addEventListener('click', e => {
       const segBtn = e.target.closest('[data-f="type"] button');
-      if (segBtn) { draft.type = segBtn.dataset.v; renderForm(); return; }
+      if (segBtn) { draft.type = segBtn.dataset.v; if (!draft.editingId && !draft.jobManual) applyAutoJob(draft); renderForm(); return; }
       const jobBtn = e.target.closest('[data-f="job"] button');
-      if (jobBtn) { draft.job = jobBtn.dataset.v; lastJob = draft.job; renderForm(); return; }
+      if (jobBtn) {
+        // 自分で選んだら、そのあとは自動で変えない
+        draft.job = jobBtn.dataset.v; draft.jobManual = true; draft.jobNote = '';
+        const t = slipTotals(draft);
+        draft.replace = data.slips.some(s => s.id !== draft.editingId && s.year === draft.year && s.month === draft.month && s.type === draft.type && jobOf(s) === draft.job && sameSlip(s, draft, t));
+        renderForm(); return;
+      }
       const a = e.target.closest('[data-a]')?.dataset.a;
       if (!a) return;
       if (a === 'pv') { const pv = $('#pv', ov); pv.classList.toggle('collapsed'); e.target.textContent = pv.classList.contains('collapsed') ? 'PDFを表示' : 'PDFを隠す'; }
@@ -1232,7 +1262,6 @@ async function processFiles(files) {
   files = [...files].filter(f => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
   if (!files.length) { toast('PDFファイルを選んでください'); return; }
   let saved = 0;
-  lastJob = null;
   for (let k = 0; k < files.length; k++) {
     const file = files[k];
     busy(files.length > 1 ? `読み取り中…（${k + 1}/${files.length}）` : '読み取り中…');
@@ -1263,9 +1292,7 @@ async function processFiles(files) {
       year: meta.year || today.getFullYear(),
       month: meta.month || today.getMonth() + 1,
       type: meta.bonus ? 'bonus' : 'salary',
-      // 本業・副業: 副業の表示中・ファイル名に「副業」・同じ取り込みで直前に選んだもの、の順に決める
-      job: state.job === 'side' || /副業/.test(file.name) ? 'side' : (lastJob || 'main'),
-      fileName: file.name,
+      fileName: file.name,   // 本業・副業は openReview の applyAutoJob で決める
       items: parsed ? parsed.items : [],
       warnings, detectNote,
     };
@@ -1293,7 +1320,7 @@ $('#yPrev').onclick = () => { state.year--; render(); };
 $('#yNext').onclick = () => { state.year++; render(); };
 $('#jobnav').onclick = e => { const v = e.target.closest('button')?.dataset.v; if (v && v !== state.job) { state.job = v; render(); } };
 $('#manual').onclick = () => {
-  openReview({ year: state.year, month: state.year === today.getFullYear() ? today.getMonth() + 1 : 1, type: 'salary', job: state.job === 'side' ? 'side' : 'main', fileName: '', items: [], warnings: [], detectNote: '' })
+  openReview({ year: state.year, month: state.year === today.getFullYear() ? today.getMonth() + 1 : 1, type: 'salary', fileName: '', items: [], warnings: [], detectNote: '' })
     .then(r => r && render());
 };
 // iPhone・iPad では、ホーム画面から開いたときにダウンロードがうまく動かないことがあるので、
