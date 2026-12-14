@@ -315,6 +315,17 @@ const man = n => {
   const v = n / 10000;
   return (Math.abs(v) >= 100 ? Math.round(v).toLocaleString('ja-JP') : (Math.round(v * 10) / 10).toLocaleString('ja-JP')) + '万円';
 };
+// [2,3,4,7] → 「2〜4月・7月」
+const monthsText = ms => {
+  const out = [];
+  for (let i = 0; i < ms.length; i++) {
+    let j = i;
+    while (j + 1 < ms.length && ms[j + 1] === ms[j] + 1) j++;
+    out.push(j > i ? `${ms[i]}〜${ms[j]}月` : `${ms[i]}月`);
+    i = j;
+  }
+  return out.join('・');
+};
 const fmtQty = (n, unit) => (Math.round(n * 100) / 100).toLocaleString('ja-JP') + (unit || '');
 const parseInput = s => {
   const t = String(s).normalize('NFKC').replace(/[,\s¥円]/g, '').replace(/^[△▲−]/, '-');
@@ -768,7 +779,13 @@ function summarizeJob(year, job) {
   const avg = zero();
   basis.forEach(m => addT(avg, m.salary));
   if (basis.length) { avg.gross /= basis.length; avg.deduct /= basis.length; avg.net /= basis.length; }
-  const projMonths = salaryMonths.length ? months.filter(m => !m.salary && m.m >= r0 && m.m <= r1).map(m => m.m) : [];
+  // 見込むのは「今月以降」の未登録の月だけ（本人の指定 2026-12-14）。
+  // 先月以前で明細が無い月は、給与が無かった月として見込みに入れない。日付は開くたびに取り直す
+  const now = new Date();
+  const firstOpen = year < now.getFullYear() ? 13 : year > now.getFullYear() ? 1 : now.getMonth() + 1;
+  const inRange = months.filter(m => !m.salary && m.m >= r0 && m.m <= r1);
+  const projMonths = salaryMonths.length ? inRange.filter(m => m.m >= firstOpen).map(m => m.m) : [];
+  const skippedMonths = salaryMonths.length ? inRange.filter(m => m.m < firstOpen).map(m => m.m) : [];
   const actual = zero(), actualSalary = zero(), actualBonus = zero();
   months.forEach(m => { if (m.salary) { addT(actual, m.salary); addT(actualSalary, m.salary); } if (m.bonus) { addT(actual, m.bonus); addT(actualBonus, m.bonus); } });
   const bonusF = Math.max(0, +data.settings.bonus[setKey(year, job)] || 0);
@@ -800,7 +817,7 @@ function summarizeJob(year, job) {
   const commute = items.filter(i => i.cat === 'pay' && /通勤|交通費/.test(i.name) && !/(^|[^非])課税/.test(i.name)).reduce((a, i) => a + i.total, 0);
   const reimburse = items.filter(i => i.cat === 'pay' && /立替|経費|精算/.test(i.name)).reduce((a, i) => a + i.total, 0);
   const projByMonth = months.map(m => (projMonths.includes(m.m) ? avg.gross : 0));
-  return { year, job, slips, months, salaryMonths, basis, avg, projMonths, projByMonth, actual, actualSalary, actualBonus, bonusF, bonusNetRatio, proj, items, commute, reimburse };
+  return { year, job, slips, months, salaryMonths, basis, avg, projMonths, skippedMonths, projByMonth, actual, actualSalary, actualBonus, bonusF, bonusNetRatio, proj, items, commute, reimburse };
 }
 
 // =====================================================================
@@ -830,7 +847,7 @@ function renderKpis(S) {
   const jl = state.job === 'main' ? '本業の' : state.job === 'side' ? '副業の' : '';
   const projNote = S.parts
     ? `本業 ${man(S.parts.main.proj.gross)}＋副業 ${man(S.parts.side.proj.gross)}（それぞれの月平均で計算）`
-    : (r ? `残り${r}ヶ月を月平均 ${man(S.avg.gross)} で計算` : '対象期間の給与はすべて登録済み') + (S.bonusF ? `・賞与見込み ${man(S.bonusF)} 含む` : '');
+    : (r ? `残り${r}ヶ月を月平均 ${man(S.avg.gross)} で計算` : S.skippedMonths.length ? '先月以前の未登録の月は見込みに入れていません' : '対象期間の給与はすべて登録済み') + (S.bonusF ? `・賞与見込み ${man(S.bonusF)} 含む` : '');
   $('#kpis').innerHTML = `
     <div class="card kpi">
       <div class="label">${jl}額面年収（ここまでの実績）</div>
@@ -966,6 +983,8 @@ function renderProj(S) {
           <div class="r total"><span>見込み年収（合計）</span><span class="num">${yen(S.proj.gross)}</span></div>
           ${S.commute + S.reimburse > 0 ? `<p class="hint" style="margin:8px 0 0">${[S.commute > 0 ? `通勤手当 ${yen(S.commute)}` : '', S.reimburse > 0 ? `立替経費など ${yen(S.reimburse)}` : ''].filter(Boolean).join('・')}は、非課税分なら源泉徴収票の「支払金額」には含まれません（目安：${yen(S.actual.gross - S.commute - S.reimburse)}）。</p>` : ''}
         </div>
+        ${[['本業', a], ['副業', b]].filter(([, P]) => P.skippedMonths.length).map(([l, P]) =>
+          `<p class="hint" style="margin:0">${l}の${monthsText(P.skippedMonths)}は、明細が無い過去の月なので見込みに入れていません。</p>`).join('')}
         <p class="hint" style="margin:0">本業と副業は、それぞれの月平均で別々に見込んでから足しています。「給与が出る期間」と「今後の賞与」は、上の「本業」「副業」に切り替えると、それぞれ設定できます。</p>
       </div>`;
     $('#method').onclick = e => { const v = e.target.dataset.v; if (!v) return; data.settings.method = v; save(); render(); };
@@ -1003,6 +1022,7 @@ function renderProj(S) {
         <div class="r"><span>給与の見込み（${man(S.avg.gross)} × ${r}ヶ月）</span><b class="num">${yen(S.avg.gross * r)}</b></div>
         <div class="r"><span>賞与の見込み</span><b class="num">${yen(S.bonusF)}</b></div>
         <div class="r total"><span>見込み年収</span><span class="num">${yen(S.proj.gross)}</span></div>
+        ${S.skippedMonths.length ? `<p class="hint" style="margin:8px 0 0">${monthsText(S.skippedMonths)}は、明細が無い過去の月なので見込みに入れていません（見込むのは今月以降の未登録の月だけです）。</p>` : ''}
         ${S.commute + S.reimburse > 0 ? `<p class="hint" style="margin:8px 0 0">${[S.commute > 0 ? `通勤手当 ${yen(S.commute)}` : '', S.reimburse > 0 ? `立替経費など ${yen(S.reimburse)}` : ''].filter(Boolean).join('・')}は、非課税分なら源泉徴収票の「支払金額」には含まれません（目安：${yen(S.actual.gross - S.commute - S.reimburse)}）。</p>` : ''}
       </div>` : ''}
     </div>`;
